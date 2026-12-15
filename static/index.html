@@ -460,6 +460,39 @@ async function loadLogs(){
 }
 
 // ---------- settings ----------
+function renderGateway(s){
+  const host = location.hostname || 'SERVER';
+  const port = s.gateway_port || 10809;
+  window.__gwPort = port;
+  const key = s.gateway_key || '<gateway_key>';
+  const box = $('#gwUsage');
+  if(box){
+    const rows = [
+      ['SOCKS5（任意地区）', `curl -x socks5h://ANY:${key}@${host}:${port} https://api.ipify.org`],
+      ['HTTP 代理（指定地区）', `curl -x http://US:${key}@${host}:${port} https://api.ipify.org`],
+      ['服务器本机直出', `curl -x socks5h://DIRECT:${key}@${host}:${port} https://api.ipify.org`],
+    ];
+    box.innerHTML = rows.map(([name, cmd]) => `
+      <div style="margin-bottom:6px">
+        <div class="hint" style="margin-bottom:2px">${esc(name)}</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <code style="flex:1;word-break:break-all">${esc(cmd)}</code>
+          <button class="copy" data-c="${esc(cmd)}">复制</button>
+        </div>
+      </div>`).join('');
+  }
+  const cb = $('#gwCountries');
+  if(cb){
+    getJSON('/api/stats').then(st => {
+      const list = (st && st.https_countries) || [];
+      if(!list.length){ cb.innerHTML = '<span class="hint">暂无 HTTPS 可用代理</span>'; return; }
+      cb.innerHTML = list.map(c =>
+        `<span class="chip" style="display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;border:1px solid var(--line);border-radius:10px;font-size:12px">${esc(c.country)} · ${c.n}</span>`
+      ).join('') + '<div class="hint" style="margin-top:4px">数字=该地区 https_ok 可用代理数；用户名填地区代码即从该地区出海</div>';
+    }).catch(()=>{ cb.innerHTML = '<span class="hint">加载失败</span>'; });
+  }
+}
+
 async function loadSettings(){
   let d;
   try { d = await getJSON('/api/settings'); } catch(e){ return; }
@@ -510,6 +543,19 @@ async function loadSettings(){
       <span class="hint">codex2api 只认 http/https/socks5</span></div>
     ${num('feed_limit','feed 单次条数','硬上限 100')}
     ${sw('feed_https_only','feed 仅给 HTTPS 可用','关掉会混入不能跑 https 的，不建议')}
+    <div class="srow" style="border-top:1px dashed var(--line);padding-top:14px">
+      <label>地区网关密钥</label>
+      <input type="text" data-k="gateway_key" value="${esc(s.gateway_key||'')}"
+             style="flex:1;min-width:280px;font-family:monospace">
+      <button class="ghost" id="gwRotateBtn" type="button">重新生成</button>
+      <span class="hint">客户端密码；用户名=地区代码（US/JP/TH…，DIRECT=服务器直出）</span></div>
+    <div class="srow"><label>地区网关端口</label>
+      <input type="number" data-k="gateway_port" value="${s.gateway_port||10809}" style="width:130px">
+      <span class="hint">只用于下方用法展示，改端口需同步容器映射</span></div>
+    <div class="srow"><label>可用地区</label>
+      <div id="gwCountries" style="flex:1;min-width:260px"><span class="hint">加载中…</span></div></div>
+    <div class="srow"><label>网关用法</label>
+      <div id="gwUsage" style="flex:1;min-width:260px"></div></div>
     ${sw('openai_probe','启用 OpenAI 实测探测','每轮用 api.openai.com 验一遍，慢但准')}
     ${sw('openai_only_feed','feed 仅给 OpenAI 可用','强烈建议开，否则对方拿去全挂')}
     ${num('openai_probe_limit','每轮探测上限','默认 400')}
@@ -527,6 +573,16 @@ async function loadSettings(){
       <span class="hint" id="saveHint"></span>
     </div>`;
 
+  renderGateway(s);
+  const rbtn = $('#gwRotateBtn');
+  if(rbtn) rbtn.onclick = () => {
+    const buf = new Uint8Array(16);
+    (crypto.getRandomValues ? crypto : {getRandomValues:a=>a}).getRandomValues(buf);
+    const key = [...buf].map(x=>x.toString(16).padStart(2,'0')).join('');
+    const el = document.querySelector('#settingsBox [data-k="gateway_key"]');
+    if(el){ el.value = key; renderGateway(Object.assign({}, s, {gateway_key: key})); }
+    toast('新密钥已填入，记得点「保存设置」生效');
+  };
   $('#saveBtn').onclick = async () => {
     const patch = {};
     document.querySelectorAll('#settingsBox [data-k]').forEach(el => {
@@ -578,6 +634,8 @@ function buildApiDocs(){
     ['随机取一个', `${base}/proxy/one${t}`, '每次返回池里最快那批中的一个'],
     ['随机取一个（JSON）', `${base}/proxy/one?format=json${t}`, ''],
     ['统计信息', `${base}/api/stats${t}`, '池子规模、国家分布、上轮结果'],
+    ['地区网关（SOCKS5/HTTP 同端口）', `socks5h://<地区代码>:<gateway_key>@${location.hostname}:${(window.__gwPort||10809)}`,
+     '地区代码见设置页；用户名 DIRECT = 服务器本机直出'],
     ['健康检查', `${base}/health`, '不需要 token'],
     ['反馈：代理可用', `${base}/api/report${t}`, 'POST {"url":"http://1.2.3.4:8080","ok":1}'],
     ['反馈：代理失效', `${base}/api/report${t}`, 'POST {"url":"...","ok":0} — 连续失败达阈值自动下线'],

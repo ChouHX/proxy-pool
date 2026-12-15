@@ -42,6 +42,8 @@ from urllib.parse import urlparse
 
 DB_PATH = "/app/data/pool.db"
 KEY = ""
+KEY_DB_CACHE = {"key": "", "ts": 0.0}
+KEY_CACHE_TTL = 5.0          # 网关密钥从池子的 settings 表热读取，5 秒缓存
 PICK_POOL = 8            # 每个地区从最快的 N 个里随机挑
 CONNECT_TIMEOUT = 8.0    # 连接上游代理超时
 HANDSHAKE_TIMEOUT = 10.0 # 与上游 / 客户端握手超时
@@ -85,6 +87,13 @@ def db_connect() -> sqlite3.Connection:
     con = sqlite3.connect(DB_PATH, timeout=3.0)
     con.row_factory = sqlite3.Row
     return con
+
+
+DIRECT_ALIAS = ("DIRECT", "LOCAL", "SERVER", "本机", "直连")
+
+
+def is_direct(country: str) -> bool:
+    return (country or "").strip().upper() in DIRECT_ALIAS
 
 
 def pick_candidates(country: str, n: int = 5) -> list[dict]:
@@ -363,6 +372,27 @@ def relay(a: socket.socket, b: socket.socket) -> None:
                 pass
 
 
+def current_key() -> str:
+    """网关密钥：优先读 DB 的 settings.gateway_key（Web 设置页可改，热生效），
+    读不到再退回命令行 --key / 环境变量 GATEWAY_KEY。"""
+    now = time.time()
+    if now - KEY_DB_CACHE["ts"] < KEY_CACHE_TTL:
+        k = KEY_DB_CACHE["key"]
+        return k or KEY
+    k = ""
+    try:
+        con = db_connect()
+        row = con.execute("SELECT v FROM settings WHERE k='gateway_key'").fetchone()
+        con.close()
+        if row and (row["v"] or "").strip():
+            k = row["v"].strip()
+    except sqlite3.Error:
+        k = ""
+    KEY_DB_CACHE["key"] = k
+    KEY_DB_CACHE["ts"] = now
+    return k or KEY
+
+
 # ─────────────────────────── 鉴权 ───────────────────────────
 def check_credentials(username: str, password: str) -> tuple[bool, str]:
     """用户名=地区代码，密码=网关密钥。返回 (是否通过, 说明)。"""
@@ -371,9 +401,10 @@ def check_credentials(username: str, password: str) -> tuple[bool, str]:
         return False, "缺少地区代码（用户名）"
     if not u.isascii() or not all(ch.isalnum() or ch in "-_" for ch in u) or len(u) > 16:
         return False, "用户名格式错误（应为 2 位地区代码，如 US / JP / ANY）"
-    if not KEY:
-        return False, "网关未配置密钥"
-    if not hmac.compare_digest(password or "", KEY):
+    key = current_key()
+    if not key:
+        return False, "网关未配置密钥（请在 Web 设置页填写 gateway_key）"
+    if not hmac.compare_digest(password or "", key):
         return False, "密码错误"
     return True, u.upper()
 
@@ -429,17 +460,25 @@ def handle_socks5(sock: socket.socket, first: bytes) -> None:
     if cmd != 0x01:
         _reject_socks5(sock, 0x07)
         return
-    ups = pick_candidates(country)
-    if not ups:
-        log(f"[socks5] 地区 {country} 暂无可用上游")
-        _reject_socks5(sock, 0x01)
-        return
-    try:
-        upsock, up = open_any(ups, host, port)
-    except Exception as e:
-        log(f"[socks5] 地区 {country} 上游全部失败 {host}:{port}: {e}")
-        _reject_socks5(sock, 0x05)
-        return
+    if is_direct(country):
+        try:
+            upsock, up = tcp_connect(host, port, CONNECT_TIMEOUT), {"url": "direct"}
+        except Exception as e:
+            log(f"[socks5] DIRECT {host}:{port} 直连失败: {e}")
+            _reject_socks5(sock, 0x05)
+            return
+    else:
+        ups = pick_candidates(country)
+        if not ups:
+            log(f"[socks5] 地区 {country} 暂无可用上游")
+            _reject_socks5(sock, 0x01)
+            return
+        try:
+            upsock, up = open_any(ups, host, port)
+        except Exception as e:
+            log(f"[socks5] 地区 {country} 上游全部失败 {host}:{port}: {e}")
+            _reject_socks5(sock, 0x05)
+            return
     _reject_socks5_ok = bytes([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
     sock.sendall(_reject_socks5_ok)
     log(f"[socks5] {country} {host}:{port} -> {up['url']}")
@@ -523,20 +562,28 @@ def handle_http_proxy(sock: socket.socket, first: bytes) -> None:
         log(f"[http] 鉴权拒绝 user={user!r}: {info}")
         return
     country = info
-    ups = pick_candidates(country)
-    if not ups:
-        body = f"no upstream proxy available for region {country}\n".encode()
-        sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
-                     b"Content-Type: text/plain\r\n"
-                     b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
-        log(f"[http] 地区 {country} 暂无可用上游")
-        return
-    try:
-        upsock, up = open_any(ups, host, port)
-    except Exception as e:
-        log(f"[http] 地区 {country} 上游全部失败 {host}:{port}: {e}")
-        sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-        return
+    if is_direct(country):
+        try:
+            upsock, up = tcp_connect(host, port, CONNECT_TIMEOUT), {"url": "direct"}
+        except Exception as e:
+            log(f"[http] DIRECT {host}:{port} 直连失败: {e}")
+            sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            return
+    else:
+        ups = pick_candidates(country)
+        if not ups:
+            body = f"no upstream proxy available for region {country}\n".encode()
+            sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                         b"Content-Type: text/plain\r\n"
+                         b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+            log(f"[http] 地区 {country} 暂无可用上游")
+            return
+        try:
+            upsock, up = open_any(ups, host, port)
+        except Exception as e:
+            log(f"[http] 地区 {country} 上游全部失败 {host}:{port}: {e}")
+            sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            return
     if method == "CONNECT":
         sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         log(f"[http] CONNECT {country} {host}:{port} -> {up['url']}")
@@ -608,16 +655,17 @@ def main() -> int:
     args = ap.parse_args()
     DB_PATH = args.db
     KEY = args.key or ""
-    if not KEY:
-        print("错误：必须通过 --key 或环境变量 GATEWAY_KEY 设置网关密钥", file=sys.stderr)
-        return 2
     if not os.path.exists(DB_PATH):
         print(f"警告：数据库 {DB_PATH} 不存在，网关会持续重试查询", file=sys.stderr)
+    if not current_key():
+        print("警告：尚未配置网关密钥，请到 Web 设置页填写 gateway_key"
+              "（或用 --key / 环境变量 GATEWAY_KEY）", file=sys.stderr)
 
     srv = ThreadedServer((args.bind, args.port), GatewayHandler)
     log(f"ProxyPool Gateway 启动 -> {args.bind}:{args.port}  "
         f"（SOCKS5/HTTP 同端口，用户名=地区代码，密码=网关密钥）")
-    log(f"地区代码示例: {COUNTRY_HINT}")
+    log(f"地区代码示例: {COUNTRY_HINT}；DIRECT = 服务器本机直出")
+    log("鉴权: 用户名=地区代码，密码=网关密钥（Web 设置页 → 地区网关密钥，热生效）")
     try:
         with open(DB_PATH, "rb") as _:
             pass

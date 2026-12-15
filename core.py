@@ -79,6 +79,8 @@ DEFAULT_SETTINGS = {
     "direct_sources": "proxyscrape_s5,monosans5,proxyscrape_http,hideip,monosans,roosterkid",
     "direct_limit": 1200,      # 直连入库每轮测多少候选
     "direct_workers": 80,
+    "gateway_key": "",         # 地区网关密钥（客户端密码；用户名=地区代码）
+    "gateway_port": 10809,     # 地区网关对外端口（仅用于 UI 显示用法）
     "static_proxies": "",      # 固定代理（如自建 Clash 的 http://IP:7890），永久保留
 }
 
@@ -253,6 +255,12 @@ def init_db() -> None:
             import secrets as _secrets
             c.execute("UPDATE settings SET v=? WHERE k='feed_key'",
                       (_secrets.token_urlsafe(24),))
+        # 首次生成地区网关密钥
+        row = c.execute("SELECT v FROM settings WHERE k='gateway_key'").fetchone()
+        if row and not (row["v"] or "").strip():
+            import secrets as _secrets
+            c.execute("UPDATE settings SET v=? WHERE k='gateway_key'",
+                      (_secrets.token_hex(16),))
 
 
 def get_sources(enabled_only: bool = False) -> list[dict]:
@@ -1112,6 +1120,9 @@ def stats() -> dict:
         countries = [dict(r) for r in c.execute(
             "SELECT country, COUNT(*) n FROM proxies WHERE alive=1 AND country<>'' "
             "GROUP BY country ORDER BY n DESC LIMIT 40").fetchall()]
+        https_countries = [dict(r) for r in c.execute(
+            "SELECT country, COUNT(*) n FROM proxies WHERE alive=1 AND https_ok=1 "
+            "AND country<>'' GROUP BY country ORDER BY n DESC LIMIT 60").fetchall()]
         schemes = [dict(r) for r in c.execute(
             "SELECT scheme, COUNT(*) n FROM proxies WHERE alive=1 GROUP BY scheme").fetchall()]
         last = g("SELECT * FROM rounds ORDER BY id DESC LIMIT 1")
@@ -1119,6 +1130,7 @@ def stats() -> dict:
     return {
         "alive": alive, "total": total, "residential": resi, "datacenter": dc,
         "https_ok": https_ok, "feed_ready": feed_ready, "openai_ok": openai_ok,
+        "https_countries": https_countries,
         "avg_latency": round(avg), "countries": countries, "schemes": schemes,
         "country_count": len(countries), "rounds": rounds,
         "last_round": dict(last) if last else None,
