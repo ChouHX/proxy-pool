@@ -320,6 +320,14 @@ def open_any(ups: list[dict], host: str, port: int) -> tuple[socket.socket, dict
     raise last if last else ConnectionError("无可用上游")
 
 
+def relay_penalized(client: socket.socket, upsock: socket.socket, up: dict) -> None:
+    """转发并在「秒断」时给该上游记一次失败罚分，避免反复撞到抖动的代理。"""
+    t0 = time.time()
+    relay(client, upsock)
+    if time.time() - t0 < 1.5:
+        penalize(up.get("url") or "", 5000)
+
+
 def relay(a: socket.socket, b: socket.socket) -> None:
     """双向转发直到任一方关闭。"""
     socks = [a, b]
@@ -435,7 +443,7 @@ def handle_socks5(sock: socket.socket, first: bytes) -> None:
     _reject_socks5_ok = bytes([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
     sock.sendall(_reject_socks5_ok)
     log(f"[socks5] {country} {host}:{port} -> {up['url']}")
-    relay(sock, upsock)
+    relay_penalized(sock, upsock, up)
 
 
 def handle_http_proxy(sock: socket.socket, first: bytes) -> None:
@@ -532,7 +540,7 @@ def handle_http_proxy(sock: socket.socket, first: bytes) -> None:
     if method == "CONNECT":
         sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         log(f"[http] CONNECT {country} {host}:{port} -> {up['url']}")
-        relay(sock, upsock)
+        relay_penalized(sock, upsock, up)
         return
     # 普通 HTTP 请求：转发（通过已建立的 CONNECT 隧道，转成 origin-form）
     try:
@@ -553,7 +561,7 @@ def handle_http_proxy(sock: socket.socket, first: bytes) -> None:
         hdr.append("Connection: close")
         upsock.sendall(("\r\n".join(hdr) + "\r\n\r\n").encode("latin-1") + rest)
         log(f"[http] {method} {country} {host}:{port} -> {up['url']}")
-        relay(sock, upsock)
+        relay_penalized(sock, upsock, up)
     except OSError:
         try:
             upsock.close()
