@@ -5,7 +5,7 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai
 
 # 零第三方依赖，只需要标准库
-COPY proxy-check.py core.py server.py ./
+COPY proxy-check.py core.py server.py gateway.py ./
 COPY static ./static
 
 RUN mkdir -p /app/data
