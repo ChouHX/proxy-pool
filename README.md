@@ -279,37 +279,19 @@ journalctl -u proxypool -f
 
 ### Docker
 
-```bash
-docker build -t proxy-pool .
-docker run -d --name proxypool -p 8787:8787 \
-  -v $(pwd)/data:/app/data --restart unless-stopped proxy-pool
-```
-
-### 地区中转网关（Regional Gateway）
-
-同一个镜像里附带 `gateway.py`：在服务器上开一个代理入口（**同一端口同时支持 SOCKS5 和 HTTP**），
-用「**用户名 = 地区代码，密码 = 网关密钥**」接入，网关会从池子里挑该地区 `https_ok=1` 的上游代理中转，
-实现「一个服务器入口，按地区代码切换出口 IP」。
+单个容器同时跑「抓取/测活/Web 面板 + 地区中转网关」，两个端口分别是 8787（面板/API）和 10808（网关）：
 
 ```bash
-docker run -d --name proxypool-gateway --restart unless-stopped \
-  -p 10809:10809 -v $(pwd)/data:/app/data \
-  ghcr.io/chouhx/proxy-pool:latest \
-  python3 gateway.py --bind 0.0.0.0 --port 10809 --key YOUR_SECRET --db /app/data/pool.db
+docker run -d --name proxypool \
+  -p 8787:8787 -p 10808:10808 \
+  -e TOKEN=你的面板密钥 -e API_PUBLIC=1 -e RUN_NOW=1 \
+  -v $(pwd)/data:/app/data --restart unless-stopped \
+  ghcr.io/chouhx/proxy-pool:latest
 ```
 
-客户端使用（`US` / `JP` / `TH` / `ANY` 等地区代码，`ANY` = 任意地区随机）：
+环境变量：`BIND`(默认 0.0.0.0) / `PORT`(8787) / `GATEWAY_PORT`(10808) / `TOKEN` / `API_PUBLIC` / `RUN_NOW` / `NO_SCHEDULER` / `GATEWAY_KEY`（网关密钥默认读数据库 `settings.gateway_key`，可在 Web 设置页改，热生效）。
 
-```bash
-# SOCKS5
-curl -x socks5h://US:YOUR_SECRET@SERVER:10809 https://api.ipify.org
-# HTTP
-curl -x http://JP:YOUR_SECRET@SERVER:10809 https://api.ipify.org
-```
-
-- 只挑选 `alive=1 AND https_ok=1` 的上游，避免拿到只能跑明文 HTTP 的代理
-- 单地区多个候选，失败自动换下一个；最近失败的上游会被降权 30 秒
-- 用户名格式校验（2~16 位字母数字/-/_），密码常数时间比对
+也可以照旧只跑面板：`docker run ... 镜像 python3 server.py --bind 0.0.0.0 --port 8787`。
 
 ### Security / 安全
 
